@@ -1,0 +1,3 @@
+{:name fixture/toolchain-file
+ :version "0.1.0"
+ :min-lod-version "0.1.0"}

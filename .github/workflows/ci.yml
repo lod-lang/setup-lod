@@ -1,0 +1,227 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call: # release.yml runs the same checks before it tags a release
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # lod-lang/lod is private: GITHUB_TOKEN of this repo cannot read its releases.
+  # LOD_RELEASES_TOKEN is a fine-grained token with read access to lod-lang/lod
+  # contents. When lod-lang/lod is public, drop it and use github.token.
+  LOD_TOKEN: ${{ secrets.LOD_RELEASES_TOKEN || github.token }}
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: actionlint
+        run: |
+          bash <(curl -fsSL https://raw.githubusercontent.com/rhysd/actionlint/v1.7.7/scripts/download-actionlint.bash) 1.7.7
+          ./actionlint -color
+      - name: shellcheck
+        run: |
+          git ls-files -z '*.sh' | xargs -0 -r shellcheck
+
+  latest:
+    name: Resolve latest lod
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - id: v
+        env:
+          GH_TOKEN: ${{ env.LOD_TOKEN }}
+        run: |
+          tag=$(gh api repos/lod-lang/lod/releases/latest --jq .tag_name)
+          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+
+  install:
+    name: Install (${{ matrix.os }}, ${{ matrix.version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+        version: ["0.1.0", latest]
+    steps:
+      - uses: actions/checkout@v4
+      - id: setup
+        uses: ./
+        with:
+          lod-version: ${{ matrix.version }}
+          token: ${{ env.LOD_TOKEN }}
+      - name: lod is on PATH and is the right version
+        env:
+          WANT: ${{ matrix.version }}
+          GOT: ${{ steps.setup.outputs.lod-version }}
+          LOD_HOME_OUT: ${{ steps.setup.outputs.lod-home }}
+        run: |
+          set -eu
+          command -v lod
+          lod --version
+          [ "$LOD_HOME_OUT" = "$LOD_HOME" ]
+          [ -x "$LOD_HOME/bin/lod" ]
+          if [ "$WANT" != latest ]; then [ "$GOT" = "$WANT" ]; fi
+          lod toolchain list
+
+  pin-sources:
+    name: Pin from ${{ matrix.fixture }}
+    needs: latest
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - fixture: toolchain-file
+            expect: "0.1.0"
+          - fixture: lod-version
+            expect: "0.1.0"
+          - fixture: min-version # only :min-lod-version: gets latest
+            expect: latest
+          - fixture: no-pin
+            expect: latest
+    steps:
+      - uses: actions/checkout@v4
+      - id: setup
+        uses: ./
+        with:
+          working-directory: test/fixtures/${{ matrix.fixture }}
+          token: ${{ env.LOD_TOKEN }}
+      - name: Resolved version matches the pin
+        env:
+          EXPECT: ${{ matrix.expect == 'latest' && needs.latest.outputs.version || matrix.expect }}
+          GOT: ${{ steps.setup.outputs.lod-version }}
+        run: |
+          echo "expected $EXPECT, got $GOT"
+          [ "$GOT" = "$EXPECT" ]
+      - name: The dispatcher downloads no other toolchain
+        working-directory: test/fixtures/${{ matrix.fixture }}
+        run: |
+          before=$(find "$LOD_HOME/toolchains" -mindepth 1 -maxdepth 1 | sort)
+          lod --version
+          after=$(find "$LOD_HOME/toolchains" -mindepth 1 -maxdepth 1 | sort)
+          [ "$before" = "$after" ]
+
+  min-too-new:
+    name: Fails when latest is older than :min-lod-version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - id: setup
+        uses: ./
+        continue-on-error: true
+        with:
+          working-directory: test/fixtures/min-too-new
+          token: ${{ env.LOD_TOKEN }}
+      - if: steps.setup.outcome != 'failure'
+        run: echo "expected setup-lod to fail" && exit 1
+
+  bad-sha256:
+    name: Fails on a wrong sha256
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - id: setup
+        uses: ./
+        continue-on-error: true
+        with:
+          lod-version: "0.1.0"
+          sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+          cache: false
+          token: ${{ env.LOD_TOKEN }}
+      - if: steps.setup.outcome != 'failure'
+        run: echo "expected setup-lod to fail" && exit 1
+      - name: Nothing was installed
+        run: '! command -v lod'
+
+  unsupported:
+    name: Fails clearly on Windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - id: setup
+        uses: ./
+        continue-on-error: true
+        with:
+          lod-version: "0.1.0"
+          token: ${{ env.LOD_TOKEN }}
+      - if: steps.setup.outcome != 'failure'
+        shell: bash
+        run: echo "expected setup-lod to fail on Windows" && exit 1
+
+  cache-miss:
+    name: Cache (first run)
+    runs-on: ubuntu-latest
+    outputs:
+      layout: ${{ steps.layout.outputs.layout }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: setup
+        uses: ./
+        with:
+          lod-version: "0.1.0"
+          # one key per workflow run, so the second job hits what the first saved
+          cache-key-suffix: ${{ github.run_id }}-${{ github.run_attempt }}
+          token: ${{ env.LOD_TOKEN }}
+      - run: '[ "${{ steps.setup.outputs.cache-hit }}" = false ]'
+      - id: layout
+        run: echo "layout=$(cd "$LOD_HOME" && find bin toolchains -maxdepth 1 | sort | tr '\n' ' ')" >> "$GITHUB_OUTPUT"
+
+  cache-hit:
+    name: Cache (second run)
+    needs: cache-miss
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - id: setup
+        uses: ./
+        with:
+          lod-version: "0.1.0"
+          cache-key-suffix: ${{ github.run_id }}-${{ github.run_attempt }}
+          # a hit must not touch the network: point the release source nowhere
+          token: ${{ env.LOD_TOKEN }}
+        env:
+          LOD_RELEASES_URL: http://127.0.0.1:9/unreachable
+          LOD_DIST_URL: ""
+      - run: '[ "${{ steps.setup.outputs.cache-hit }}" = true ]'
+      - name: Same layout as a cache miss
+        env:
+          WANT: ${{ needs.cache-miss.outputs.layout }}
+        run: |
+          got="$(cd "$LOD_HOME" && find bin toolchains -maxdepth 1 | sort | tr '\n' ' ')"
+          echo "miss: $WANT"; echo "hit:  $got"
+          [ "$got" = "$WANT" ]
+      - run: lod --version
+
+  end-to-end:
+    name: New app passes its checks (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./
+        with:
+          token: ${{ env.LOD_TOKEN }}
+      - working-directory: ${{ runner.temp }}
+        run: |
+          lod new app acme/demo
+          cd demo
+          lod fmt --check
+          lod lint
+          lod test
+          lod build

@@ -1,0 +1,92 @@
+name: Release
+
+# Release by pushing a semver tag:
+#   git tag v1.2.0 && git push origin v1.2.0
+# CI runs on the tag; if it passes, a GitHub release is created and the moving
+# major tag (v1) is set to the new release, so `lod-lang/setup-lod@v1` gets it.
+# Prerelease tags (v1.2.0-rc.1) get a prerelease and do not move v1.
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+      - "v[0-9]+.[0-9]+.[0-9]+-*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  meta:
+    name: Check tag
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      major: ${{ steps.meta.outputs.major }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: meta
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -eu
+          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "::error::tag $TAG is not vMAJOR.MINOR.PATCH[-PRE]"
+            exit 1
+          fi
+          version="${TAG#v}"
+          major="v${version%%.*}"
+          prerelease=false
+          case "$version" in *-*) prerelease=true ;; esac
+          # Users run action.yml from the tag: it must not point at a branch.
+          if grep -nE 'lod-lang/[A-Za-z0-9_.-]+/(main|master)/' action.yml; then
+            echo "::error::action.yml fetches from a branch; pin a tag instead"
+            exit 1
+          fi
+          {
+            echo "version=$version"
+            echo "major=$major"
+            echo "prerelease=$prerelease"
+          } >> "$GITHUB_OUTPUT"
+
+  ci:
+    name: CI
+    needs: meta
+    uses: ./.github/workflows/ci.yml
+    secrets: inherit
+
+  release:
+    name: Publish release
+    needs: [meta, ci]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          PRERELEASE: ${{ needs.meta.outputs.prerelease }}
+        run: |
+          set -eu
+          flags="--verify-tag --generate-notes --title $TAG"
+          if [ "$PRERELEASE" = true ]; then flags="$flags --prerelease"; fi
+          # shellcheck disable=SC2086
+          gh release create "$TAG" $flags
+      - name: Move ${{ needs.meta.outputs.major }} to this release
+        if: needs.meta.outputs.prerelease == 'false'
+        env:
+          MAJOR: ${{ needs.meta.outputs.major }}
+        run: |
+          set -eu
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -fa "$MAJOR" -m "$MAJOR -> $GITHUB_REF_NAME" "$GITHUB_SHA"
+          git push -f origin "refs/tags/$MAJOR"

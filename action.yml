@@ -1,0 +1,109 @@
+name: Setup Lod
+description: Install the Lod devkit, cache it, and put lod on PATH.
+author: lod-lang
+branding:
+  icon: terminal
+  color: purple
+
+inputs:
+  lod-version:
+    description: >-
+      Version to install, such as 0.1.0, or latest. Empty: the project's pin
+      (lod-toolchain.edn, then :lod-version in lod.edn), else the latest release.
+    required: false
+    default: ""
+  profile:
+    description: Devkit profile, full or lite.
+    required: false
+    default: full
+  sha256:
+    description: Expected SHA-256 of the devkit archive, from a source you trust.
+    required: false
+    default: ""
+  working-directory:
+    description: Where to start looking for lod.edn and lod-toolchain.edn.
+    required: false
+    default: "."
+  cache:
+    description: Cache the installed toolchain.
+    required: false
+    default: "true"
+  cache-deps:
+    description: Cache dependencies and the stdlib cache under LOD_HOME.
+    required: false
+    default: "true"
+  cache-key-suffix:
+    description: Text added to the cache keys.
+    required: false
+    default: ""
+  token:
+    description: Token for the GitHub API and release downloads.
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  lod-version:
+    description: The version that was installed.
+    value: ${{ steps.resolve.outputs.version }}
+  lod-home:
+    description: The LOD_HOME path.
+    value: ${{ steps.resolve.outputs.lod-home }}
+  cache-hit:
+    description: true if the toolchain came from the cache.
+    value: ${{ steps.toolchain-cache.outputs.cache-hit == 'true' }}
+
+runs:
+  using: composite
+  steps:
+    - id: resolve
+      shell: bash
+      env:
+        INPUT_LOD_VERSION: ${{ inputs.lod-version }}
+        INPUT_PROFILE: ${{ inputs.profile }}
+        INPUT_WORKING_DIRECTORY: ${{ inputs.working-directory }}
+        GH_TOKEN: ${{ inputs.token }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/resolve.sh"
+
+    - id: toolchain-cache
+      if: inputs.cache == 'true'
+      uses: actions/cache/restore@v4
+      with:
+        path: |
+          ${{ steps.resolve.outputs.lod-home }}/toolchains/${{ steps.resolve.outputs.name }}
+          ${{ steps.resolve.outputs.lod-home }}/setup-lod/install.sh
+        key: setup-lod-v1-${{ steps.resolve.outputs.name }}-${{ inputs.sha256 }}${{ inputs.cache-key-suffix }}
+
+    - id: install
+      shell: bash
+      env:
+        CACHE_HIT: ${{ steps.toolchain-cache.outputs.cache-hit == 'true' }}
+        VERSION: ${{ steps.resolve.outputs.version }}
+        NAME: ${{ steps.resolve.outputs.name }}
+        TRIPLE: ${{ steps.resolve.outputs.triple }}
+        PROFILE: ${{ steps.resolve.outputs.profile }}
+        LOD_HOME: ${{ steps.resolve.outputs.lod-home }}
+        REPO: ${{ steps.resolve.outputs.repo }}
+        INPUT_SHA256: ${{ inputs.sha256 }}
+        GH_TOKEN: ${{ inputs.token }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/install-lod.sh"
+
+    # Saved now, not at the end of the job, so a failing build still keeps it.
+    - if: inputs.cache == 'true' && steps.toolchain-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: |
+          ${{ steps.resolve.outputs.lod-home }}/toolchains/${{ steps.resolve.outputs.name }}
+          ${{ steps.resolve.outputs.lod-home }}/setup-lod/install.sh
+        key: ${{ steps.toolchain-cache.outputs.cache-primary-key }}
+
+    - if: inputs.cache-deps == 'true'
+      uses: actions/cache@v4
+      with:
+        path: |
+          ${{ steps.resolve.outputs.lod-home }}/libs
+          ${{ steps.resolve.outputs.lod-home }}/cache
+          ${{ steps.resolve.outputs.lod-home }}/manifests
+          ${{ steps.resolve.outputs.lod-home }}/index
+        key: setup-lod-deps-v1-${{ steps.resolve.outputs.version }}-${{ steps.resolve.outputs.triple }}-${{ hashFiles(format('{0}/**/lod.lock', inputs.working-directory), format('{0}/**/lod.edn', inputs.working-directory)) }}${{ inputs.cache-key-suffix }}
+        restore-keys: |
+          setup-lod-deps-v1-${{ steps.resolve.outputs.version }}-${{ steps.resolve.outputs.triple }}-
